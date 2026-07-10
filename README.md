@@ -12,7 +12,37 @@ A pi extension for [codex-lb](https://github.com/Soju06/codex-lb) with higher co
 
 ## Installation
 
-This extension is in `~/.pi/agent/extensions/pi-codex-lb-provider/`, which is auto-discovered by pi. No installation needed.
+Install as a pi package from git (pi clones it to `~/.pi/agent/git/` and adds it to `settings.json` automatically):
+
+```bash
+pi install git:github.com/seeyabye/pi-codex-lb-provider
+```
+
+This is the recommended method. The extension auto-loads on every pi session. To try it without installing, use `-e`:
+
+```bash
+pi -e git:github.com/seeyabye/pi-codex-lb-provider
+```
+
+### Updating
+
+After pushing or pulling new commits to the repo, reconcile the managed clone:
+
+```bash
+pi update --extensions
+```
+
+Or update a single package:
+
+```bash
+pi update --extension git:github.com/seeyabye/pi-codex-lb-provider
+```
+
+### Removing
+
+```bash
+pi remove git:github.com/seeyabye/pi-codex-lb-provider
+```
 
 ## Configuration
 
