@@ -1,0 +1,9 @@
+{
+  "name": "pi-codex-lb-provider",
+  "version": "1.0.0",
+  "description": "Pi extension for codex-lb with Responses API compatibility, dynamic model sync, and usage footer",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

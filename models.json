@@ -1,0 +1,104 @@
+[
+  {
+    "id": "gpt-5.6-sol",
+    "name": "GPT-5.6-Sol (Codex LB)",
+    "reasoning": true,
+    "input": ["text", "image"],
+    "contextWindow": 372000,
+    "maxTokens": 128000,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+    "thinkingLevelMap": {
+      "off": "off",
+      "minimal": "low",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  {
+    "id": "gpt-5.6-terra",
+    "name": "GPT-5.6-Terra (Codex LB)",
+    "reasoning": true,
+    "input": ["text", "image"],
+    "contextWindow": 372000,
+    "maxTokens": 128000,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+    "thinkingLevelMap": {
+      "off": "off",
+      "minimal": "low",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  {
+    "id": "gpt-5.6-luna",
+    "name": "GPT-5.6-Luna (Codex LB)",
+    "reasoning": true,
+    "input": ["text", "image"],
+    "contextWindow": 372000,
+    "maxTokens": 128000,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+    "thinkingLevelMap": {
+      "off": "off",
+      "minimal": "low",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  {
+    "id": "gpt-5.5",
+    "name": "GPT-5.5 (Codex LB)",
+    "reasoning": true,
+    "input": ["text", "image"],
+    "contextWindow": 272000,
+    "maxTokens": 128000,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+    "thinkingLevelMap": {
+      "off": "off",
+      "minimal": "low",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  {
+    "id": "gpt-5.4",
+    "name": "GPT-5.4 (Codex LB)",
+    "reasoning": true,
+    "input": ["text", "image"],
+    "contextWindow": 272000,
+    "maxTokens": 128000,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+    "thinkingLevelMap": {
+      "off": "off",
+      "minimal": "low",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  {
+    "id": "gpt-5.4-mini",
+    "name": "GPT-5.4 Mini (Codex LB)",
+    "reasoning": true,
+    "input": ["text", "image"],
+    "contextWindow": 272000,
+    "maxTokens": 128000,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+    "thinkingLevelMap": {
+      "off": "off",
+      "minimal": "low",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  }
+]
