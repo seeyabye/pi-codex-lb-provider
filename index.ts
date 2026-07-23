@@ -15,6 +15,11 @@
  * mapping is deleted when the stream settles (done/error), bounding growth.
  * SSE transport only.
  *
+ * Statusline modes (/codex-lb-status statusline on|off|auto):
+ *   on   — always render the footer (any model)
+ *   off  — never render the footer
+ *   auto — render only while a codex-lb model is active (default)
+ *
  * Auth: `export CODEX_LB_API_KEY=...`, or `/login codex-lb`.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -93,24 +98,22 @@ const COMMAND_DEFAULT_TIMEOUT_MS = 15_000;
 const BAR_SEGMENTS = 20;
 const STATUS_KEY = "codex-lb-usage";
 
+type StatuslineMode = "auto" | "on" | "off";
+
 let sessionPlan: string | null = null;
 let cachedUsage: { createdAt: number; payload: V1UsagePayload } | null = null;
 let activeStreams = 0;
-// LIFO stack recording whether each in-flight agent run STARTED on a codex-lb
-// model, so agent_end decrements correctly even if the model changed mid-run.
+// LIFO stack recording whether each in-flight agent run touched codex-lb
+// (started on it or switched to it mid-run), so agent_end decrements correctly
+// even if the model changed mid-run.
 const codexRunStack: boolean[] = [];
 let lastUsageFetchTime = 0;
 let usageFetchInFlight = false;
 // Serializes ALL usage fetches so they apply in start order (newest last) and
 // lastUsageFetchTime stays monotonic — no stale response can overwrite newer.
 let usageFetchChain: Promise<V1UsagePayload | null> = Promise.resolve(null);
-// Bumped on /codex-lb-status --clear-statusline; background fetches capture it
-// at start and discard their result if a clear happened since (durable clear).
-let clearedGen = 0;
-// Sticky suppression: once the user clears, background fetches must NOT
-// recreate the footer (even post-clear ones with a fresh generation). Cleared
-// only by a statusline-enabled command or a fresh session_start.
-let statuslineSuppressed = false;
+// statusline display mode: on=always, off=never, auto=only on codex-lb models.
+let statuslineMode: StatuslineMode = "auto";
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let endFetchTimer: ReturnType<typeof setTimeout> | null = null;
 let cachedApiKey: string | undefined;
@@ -290,7 +293,7 @@ function applyUsage(payload: V1UsagePayload, ctx: any): void {
   if (!usageAbort || usageAbort.signal.aborted) return; // session shut down
   storeUsage(payload);
   updateUsageStatus(ctx);
-  if (activeStreams === 0 && !statuslineSuppressed) resetIdleTimer(ctx);
+  if (activeStreams === 0 && statuslineMode !== "off") resetIdleTimer(ctx);
 }
 
 async function throttledFetchUsage(apiKey: string | undefined, options?: { force?: boolean; signal?: AbortSignal; timeoutMs?: number }): Promise<V1UsagePayload | null> {
@@ -313,26 +316,24 @@ async function throttledFetchUsage(apiKey: string | undefined, options?: { force
   }
 }
 
-/** Fetch + apply for background triggers. Guards against: a clear since start
- *  (clearedGen), the invocation's own signal aborting (session replaced),
- *  the controller being replaced (signal identity), and shutdown. Re-arms the
- *  idle timer on a transient failure so polling is self-sustaining. */
+/** Fetch + apply for background triggers. Guards against the invocation's own
+ *  signal aborting (session replaced) and the controller being replaced
+ *  (signal identity). Re-arms the idle timer on a transient failure so polling
+ *  is self-sustaining (skipped while the statusline is off). */
 async function refreshUsage(ctx: any, opts: { force?: boolean; signal?: AbortSignal; onEmpty?: boolean } = {}): Promise<void> {
-  const gen = clearedGen;
   if (opts.signal?.aborted) return;
   // Resolve the live key each poll so /login or /logout take effect immediately.
   const key = await currentApiKey(ctx);
   if (opts.signal?.aborted) return; // session replaced during key resolution
   if (!usageAbort || usageAbort.signal !== opts.signal) return;
   const usage = await throttledFetchUsage(key, opts);
-  if (clearedGen !== gen) return; // cleared since this fetch started
   if (opts.signal?.aborted) return; // invocation's controller aborted (session replaced)
   if (!usageAbort || usageAbort.signal !== opts.signal || usageAbort.signal.aborted) return;
   if (usage) applyUsage(usage, ctx); // applyUsage re-arms idle timer on success when idle
   else if (opts.onEmpty) updateUsageStatus(ctx);
   // Sustain idle polling across transient failures (applyUsage already re-arms
-  // on success); skip while suppressed so a cleared footer stays gone.
-  if (!usage && activeStreams === 0 && !statuslineSuppressed) resetIdleTimer(ctx);
+  // on success); skip while the statusline is off.
+  if (!usage && activeStreams === 0 && statuslineMode !== "off") resetIdleTimer(ctx);
 }
 
 function getCachedUsage(): V1UsagePayload | null {
@@ -341,15 +342,10 @@ function getCachedUsage(): V1UsagePayload | null {
 }
 
 function updateUsageStatus(ctx: any): void {
-  // Only render the footer while a codex-lb model is active.
+  // off → never; auto → only while a codex-lb model is active; on → always.
   let model: any;
   try { model = ctx.model; } catch { model = undefined; }
-  if (model?.provider !== PROVIDER_ID) {
-    try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
-    return;
-  }
-  // Sticky suppression: a cleared footer stays hidden until explicitly re-enabled.
-  if (statuslineSuppressed) {
+  if (statuslineMode === "off" || (statuslineMode === "auto" && model?.provider !== PROVIDER_ID)) {
     try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
     return;
   }
@@ -362,20 +358,8 @@ function updateUsageStatus(ctx: any): void {
   } catch {}
 }
 
-function clearUsageStatus(ctx: any): void {
-  try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
-  clearedGen++; // invalidate in-flight background fetches
-  statuslineSuppressed = true; // sticky: background fetches must not recreate it
-  sessionPlan = null;
-  cachedUsage = null;
-  // NOTE: activeStreams is intentionally NOT reset — a clear can happen mid-run
-  // and resetting it would corrupt concurrent-stream tracking.
-  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-  if (endFetchTimer) { clearTimeout(endFetchTimer); endFetchTimer = null; }
-}
-
 function resetIdleTimer(ctx: any): void {
-  if (!usageAbort || statuslineSuppressed) return; // shut down or footer suppressed
+  if (!usageAbort || statuslineMode === "off") return; // shut down or statusline off
   if (idleTimer) clearTimeout(idleTimer);
   const signal = usageAbort.signal;
   idleTimer = setTimeout(() => {
@@ -400,21 +384,37 @@ function scheduleEndFetch(ctx: any): void {
 const COMMAND_NAME = "codex-lb-status";
 
 interface CommandCompletion { value: string; label: string; description?: string }
-const COMMAND_COMPLETIONS: readonly CommandCompletion[] = [
+
+const FIRST_COMPLETIONS: readonly CommandCompletion[] = [
+  { value: "statusline ", label: "statusline", description: "Set statusline mode: on|off|auto" },
   { value: "--refresh", label: "--refresh", description: "Refresh usage instead of cached data" },
-  { value: "--no-statusline", label: "--no-statusline", description: "Do not update the statusline" },
-  { value: "--clear-statusline", label: "--clear-statusline", description: "Clear the usage statusline" },
+  { value: "--no-statusline", label: "--no-statusline", description: "Do not update the statusline for this run" },
   { value: "--timeout ", label: "--timeout", description: "Set query timeout in seconds" },
 ];
 
-interface ParsedCommandArgs { refresh: boolean; statusline: boolean; clearStatusline: boolean; timeoutMs: number }
+const MODE_COMPLETIONS: readonly CommandCompletion[] = [
+  { value: "on", label: "on", description: "Always show the statusline (any model)" },
+  { value: "off", label: "off", description: "Never show the statusline" },
+  { value: "auto", label: "auto", description: "Show only on codex-lb models (default)" },
+];
+
+interface ParsedCommandArgs { subcommand?: "statusline"; mode?: StatuslineMode; refresh: boolean; statusline: boolean; timeoutMs: number }
 
 function parseCommandArgs(args: string): { ok: true; value: ParsedCommandArgs } | { ok: false; error: string } {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
-  let refresh = false, statusline = true, clearStatusline = false, timeoutMs = COMMAND_DEFAULT_TIMEOUT_MS;
+  if (tokens.length === 0) return { ok: true, value: { refresh: false, statusline: true, timeoutMs: COMMAND_DEFAULT_TIMEOUT_MS } };
+  // statusline <on|off|auto> subcommand
+  if (tokens[0] === "statusline") {
+    const val = tokens[1];
+    if (val === "on" || val === "off" || val === "auto") {
+      return { ok: true, value: { subcommand: "statusline", mode: val, refresh: false, statusline: true, timeoutMs: COMMAND_DEFAULT_TIMEOUT_MS } };
+    }
+    return { ok: false, error: "Usage: /codex-lb-status statusline on|off|auto" };
+  }
+  // flag form
+  let refresh = false, statusline = true, timeoutMs = COMMAND_DEFAULT_TIMEOUT_MS;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    if (token === "--clear-statusline") { clearStatusline = true; continue; }
     if (token === "--no-statusline") { statusline = false; continue; }
     if (token === "--refresh") { refresh = true; continue; }
     if (token === "--timeout") {
@@ -424,41 +424,71 @@ function parseCommandArgs(args: string): { ok: true; value: ParsedCommandArgs } 
       if (!Number.isFinite(n) || n <= 0 || n > 120) return { ok: false, error: "--timeout must be a number of seconds between 1 and 120." };
       timeoutMs = Math.round(n * 1000); i += 1; continue;
     }
-    return { ok: false, error: `Unknown option: ${token}. Usage: /codex-lb-status [--refresh] [--no-statusline] [--clear-statusline] [--timeout seconds]` };
+    return { ok: false, error: `Unknown option: ${token}. Usage: /codex-lb-status [statusline on|off|auto] [--refresh] [--no-statusline] [--timeout seconds]` };
   }
-  return { ok: true, value: { refresh, statusline, clearStatusline, timeoutMs } };
+  return { ok: true, value: { refresh, statusline, timeoutMs } };
 }
 
 function completeCommandArgs(prefix: string): CommandCompletion[] | null {
-  const trimmed = prefix.trimStart();
-  if (trimmed === "") return [...COMMAND_COMPLETIONS];
-  const trailingSpace = /\s$/.test(prefix);
   const tokens = prefix.trimEnd().split(/\s+/).filter(Boolean);
-  const previous = tokens.at(-1);
-  if (previous === "--timeout" && trailingSpace) return null;
-  if (!trailingSpace && tokens.at(-2) === "--timeout") return null;
-  const current = trailingSpace ? "" : (previous ?? "");
+  const trailingSpace = /\s$/.test(prefix);
+  // Completing the first token (statusline subcommand or a flag)
+  if (tokens.length === 0 || (tokens.length === 1 && !trailingSpace)) {
+    const current = tokens[0] ?? "";
+    const matches = FIRST_COMPLETIONS.filter((c) => c.value.startsWith(current));
+    return matches.length > 0 ? matches : null;
+  }
+  // statusline <mode> completion
+  if (tokens[0] === "statusline") {
+    if (tokens.length === 1 && trailingSpace) {
+      return MODE_COMPLETIONS.map((m) => ({ ...m, value: `${prefix}${m.value}` }));
+    }
+    if (tokens.length === 2 && !trailingSpace) {
+      const current = tokens[1];
+      const matches = MODE_COMPLETIONS.filter((m) => m.value.startsWith(current));
+      if (matches.length === 0) return null;
+      const base = prefix.slice(0, prefix.length - current.length);
+      return matches.map((m) => ({ ...m, value: `${base}${m.value}` }));
+    }
+    return null;
+  }
+  // --timeout <value> takes a numeric argument (no flag completion after it)
+  const last = tokens[tokens.length - 1];
+  if (last === "--timeout" && trailingSpace) return null;
+  if (!trailingSpace && tokens[tokens.length - 2] === "--timeout") return null;
+  // Completing a subsequent flag
+  const current = trailingSpace ? "" : last;
   if (current && !current.startsWith("-")) return null;
-  const currentRaw = trailingSpace ? "" : (prefix.match(/\S+$/)?.[0] ?? "");
-  const completionPrefix = trailingSpace ? prefix : prefix.slice(0, prefix.length - currentRaw.length);
-  const matches = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(current));
-  return matches.length > 0 ? matches.map((item) => ({ ...item, value: `${completionPrefix}${item.value}` })) : null;
+  const matches = FIRST_COMPLETIONS.filter((c) => c.value.startsWith(current) && c.value !== "statusline ");
+  if (matches.length === 0) return null;
+  const base = trailingSpace ? prefix : prefix.slice(0, prefix.length - current.length);
+  return matches.map((c) => ({ ...c, value: `${base}${c.value}` }));
 }
 
 async function runUsageCommand(args: string, ctx: any): Promise<void> {
   const parsed = parseCommandArgs(args);
   if (!parsed.ok) { ctx.ui.notify(parsed.error, "warning"); return; }
   const opts = parsed.value;
-  if (opts.clearStatusline) { clearUsageStatus(ctx); ctx.ui.notify("Codex LB usage statusline cleared.", "info"); return; }
-  // A statusline-enabled command re-enables the footer (clears sticky suppression).
-  if (opts.statusline) statuslineSuppressed = false;
+  // statusline mode subcommand
+  if (opts.subcommand === "statusline" && opts.mode) {
+    statuslineMode = opts.mode;
+    if (statuslineMode === "off") {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      updateUsageStatus(ctx); // hides the footer
+    } else {
+      updateUsageStatus(ctx); // render from cache immediately (on/auto)
+      const signal = usageAbort?.signal;
+      refreshUsage(ctx, { force: true, signal, onEmpty: true }); // fetch fresh + render
+    }
+    ctx.ui.notify(`Codex LB statusline: ${statuslineMode}`, "info");
+    return;
+  }
   const cached = getCachedUsage();
   if (cached && !opts.refresh) {
-    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0) resetIdleTimer(ctx); }
+    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0 && statuslineMode !== "off") resetIdleTimer(ctx); }
     ctx.ui.notify(formatCodexLbUsageReport(cached, true), "info");
     return;
   }
-  const gen = clearedGen;
   const signal = usageAbort?.signal;
   if (opts.statusline) { try { ctx.ui.setStatus(STATUS_KEY, "checking"); } catch {} }
   const key = await currentApiKey(ctx);
@@ -466,17 +496,12 @@ async function runUsageCommand(args: string, ctx: any): Promise<void> {
   const fetched = await throttledFetchUsage(key, { force: true, signal, timeoutMs: opts.timeoutMs });
   if (signal?.aborted) return; // shutdown aborted the fetch — don't touch stale UI
   if (!fetched) {
-    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0) resetIdleTimer(ctx); }
+    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0 && statuslineMode !== "off") resetIdleTimer(ctx); }
     ctx.ui.notify("Unable to read Codex LB usage. Check that codex-lb is running and the API key is valid.", "error");
     return;
   }
-  // Show the report regardless; only persist + update the statusline if the
-  // user hasn't cleared since this refresh started (durable clear).
-  const clearedSinceStart = clearedGen !== gen;
-  if (!clearedSinceStart) {
-    storeUsage(fetched);
-    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0) resetIdleTimer(ctx); }
-  }
+  storeUsage(fetched);
+  if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0 && statuslineMode !== "off") resetIdleTimer(ctx); }
   ctx.ui.notify(formatCodexLbUsageReport(fetched, false), "info");
 }
 
@@ -546,7 +571,6 @@ export default function (pi: ExtensionAPI) {
     usageAbort = new AbortController();
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
     if (endFetchTimer) { clearTimeout(endFetchTimer); endFetchTimer = null; }
-    statuslineSuppressed = false; // fresh session: re-enable the footer
     codexRunStack.length = 0;
     const signal = usageAbort.signal;
     resolveApiKey(ctx.modelRegistry).then(() => refreshUsage(ctx, { force: true, signal, onEmpty: true }));
