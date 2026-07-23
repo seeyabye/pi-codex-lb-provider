@@ -17,3 +17,7 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local session data + backup
+.pi/
+pi-codex-lb-provider.bak/

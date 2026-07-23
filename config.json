@@ -1,15 +1,4 @@
 {
-  "name": "codex-lb",
-  "baseUrl": "http://localhost:2455/v1",
-  "api": "openai-completions",
-  "apiKey": "$CODEX_LB_API_KEY",
-  "headers": { "User-Agent": "pi-coding-agent" },
-  "compat": {
-    "supportsStore": false,
-    "supportsDeveloperRole": false,
-    "supportsReasoningEffort": true,
-    "maxTokensField": "max_tokens",
-    "thinkingFormat": "openai",
-    "requiresReasoningContentOnAssistantMessages": true
-  }
+  "baseUrl": "http://localhost:2455/backend-api",
+  "apiKey": "$CODEX_LB_API_KEY"
 }

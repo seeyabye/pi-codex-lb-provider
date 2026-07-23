@@ -1,710 +1,601 @@
 /**
- * Codex LB Provider Extension
+ * Codex LB Provider
  *
- * Registers codex-lb (http://localhost:2455) as a custom provider with
- * higher compatibility than the default models.json entry:
+ * codex-lb (https://github.com/Soju06/codex-lb) proxies the ChatGPT Codex
+ * backend. This extension registers a codex-lb provider that uses Pi's
+ * openai-codex-responses transport, redirecting only the base URL to a local
+ * codex-lb instance, AND restores the usage statusline + /codex-lb-status
+ * command (polling /v1/usage for pool + upstream credit windows).
  *
- *   - Stale-While-Revalidate model sync: live `/v1/models` (Codex catalog
- *     when `client_version` is present, OpenAI-compatible otherwise) is
- *     merged with the embedded catalog and hot-swapped at runtime, so new
- *     upstream models (gpt-5.6-*) appear without editing models.json.
- *   - patch.json + custom-models.json overlays applied on top of the winner.
- *   - Usage footer: fetches account/request limits from the dashboard API
- *     and renders a status-line footer while codex-lb models are active.
- *   - Orphaned tool-call repair: synthesizes placeholder tool results for
- *     assistant tool calls whose matching `tool` result was dropped during
- *     context compaction (prevents 400s on Responses-style requests).
+ * Auth bridge: Pi's codex transport parses the API key as a ChatGPT JWT
+ * (extractAccountId throws on non-JWT keys). codex-lb uses its own sk-clb-
+ * keys and ignores the client's chatgpt-account-id. So each streamSimple
+ * call mints a unique fake JWT mapped to the real key; a one-time fetch
+ * wrapper swaps the bearer back by exact map lookup (concurrency-safe). The
+ * mapping is deleted when the stream settles (done/error), bounding growth.
+ * SSE transport only.
  *
- * Usage:
- *   # Option 1: env var (existing codex-lb setup)
- *   export CODEX_LB_API_KEY=your-api-key
- *
- *   # Option 2: store in auth.json (recommended for /login support)
- *   # Add to ~/.pi/agent/auth.json:
- *   #   "codex-lb": { "type": "api_key", "key": "your-api-key" }
- *
- *   pi -e ~/.pi/agent/extensions/pi-codex-lb-provider
- *   # or place in ~/.pi/agent/extensions/ for auto-discovery
- *
- * @see https://github.com/Soju06/codex-lb
+ * Auth: `export CODEX_LB_API_KEY=...`, or `/login codex-lb`.
  */
-
-import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import type { OAuthLoginCallbacks } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { openAICodexResponsesApi, clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import modelsData from "./models.json" with { type: "json" };
-import patchData from "./patch.json" with { type: "json" };
-import configData from "./config.json" with { type: "json" };
-import fs from "fs";
-import os from "os";
-import path from "path";
+import config from "./config.json" with { type: "json" };
 
-// ─── Usage/Plan Types ────────────────────────────────────────────────────────
+const { stream: codexStream } = openAICodexResponsesApi();
+
+const PROVIDER_ID = "codex-lb";
+// Derive the usage endpoint from the base URL's origin so any baseUrl shape
+// (e.g. /backend-api, /backend-api/codex/responses) resolves to the host root,
+// not a mangled path like .../codex/responses/v1/usage.
+const USAGE_API_URL = (() => {
+  try { return new URL(config.baseUrl).origin + "/v1/usage"; }
+  catch { return config.baseUrl.replace(/^(https?:\/\/[^/]+).*/, "$1") + "/v1/usage"; }
+})();
+const API_KEY_ENV = config.apiKey.replace(/^\$/, "");
+
+// ─── Auth bridge (fake JWT + fetch swap) ──────────────────────────────────────
+
+// Fake-JWT payload (base64 of {"https://api.openai.com/auth":{"chatgpt_account_id":"codex-lb"}}).
+// extractAccountId reads only parts[1]; the signature segments (parts[2]) carries
+// a per-call nonce so each stream's bearer is unique (concurrency-safe).
+const FAKE_JWT_PAYLOAD =
+  "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiY29kZXgtbGIifX0=";
+
+// fake-JWT-bearer -> real sk-clb- key. Persisted on globalThis so a module
+// reload reuses the same map the (still-installed) wrapper reads, and so the
+// wrapper installs only once across reloads (idempotent marker).
+const keyMap: Map<string, string> =
+  (globalThis as any).__codexLbKeyMap ??
+  ((globalThis as any).__codexLbKeyMap = new Map<string, string>());
+
+// Nonce counter persisted on globalThis so a module reload cannot recreate a
+// token that collides with a still-live stream from the previous instance.
+const nonceState: { n: number } =
+  (globalThis as any).__codexLbNonce ?? ((globalThis as any).__codexLbNonce = { n: 0 });
+
+function patchFetch(): void {
+  const fetchFn = globalThis.fetch as any;
+  if (fetchFn?.__codexLbPatched) return;
+  const realFetch = globalThis.fetch;
+  const wrapper = async (input: any, init: any) => {
+    if (init?.headers) {
+      const headers = new Headers(init.headers);
+      const auth = headers.get("authorization");
+      if (auth?.startsWith("Bearer codexlb.")) {
+        const realKey = keyMap.get(auth.slice("Bearer ".length));
+        if (realKey) {
+          headers.set("authorization", `Bearer ${realKey}`);
+          return realFetch(input, { ...init, headers });
+        }
+      }
+    }
+    return realFetch(input, init);
+  };
+  (wrapper as any).__codexLbPatched = true;
+  (globalThis as any).fetch = wrapper;
+}
+
+// ─── Models (embedded catalog) ─────────────────────────────────────────────────
+
+const models = modelsData.map(
+  ({ api: _api, baseUrl: _baseUrl, provider: _provider, ...model }) => model,
+);
+
+// ─── Usage / Statusline ───────────────────────────────────────────────────────
 
 const USAGE_THROTTLE_MS = 30_000;
 const USAGE_FETCH_TIMEOUT_MS = 5000;
 const END_SETTLE_MS = 2000;
 const IDLE_POLL_MS = 45_000;
+const USAGE_CACHE_TTL_MS = 5 * 60 * 1000;
+const COMMAND_DEFAULT_TIMEOUT_MS = 15_000;
+const BAR_SEGMENTS = 20;
+const STATUS_KEY = "codex-lb-usage";
 
 let sessionPlan: string | null = null;
-let sessionConcurrency: number | null = null;
-let sessionOthers: number | null = null;
+let cachedUsage: { createdAt: number; payload: V1UsagePayload } | null = null;
 let activeStreams = 0;
+// LIFO stack recording whether each in-flight agent run STARTED on a codex-lb
+// model, so agent_end decrements correctly even if the model changed mid-run.
+const codexRunStack: boolean[] = [];
 let lastUsageFetchTime = 0;
 let usageFetchInFlight = false;
+// Serializes ALL usage fetches so they apply in start order (newest last) and
+// lastUsageFetchTime stays monotonic — no stale response can overwrite newer.
+let usageFetchChain: Promise<V1UsagePayload | null> = Promise.resolve(null);
+// Bumped on /codex-lb-status --clear-statusline; background fetches capture it
+// at start and discard their result if a clear happened since (durable clear).
+let clearedGen = 0;
+// Sticky suppression: once the user clears, background fetches must NOT
+// recreate the footer (even post-clear ones with a fresh generation). Cleared
+// only by a statusline-enabled command or a fresh session_start.
+let statuslineSuppressed = false;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let endFetchTimer: ReturnType<typeof setTimeout> | null = null;
-
-// ─── Config ───────────────────────────────────────────────────────────────────
-
-const PROVIDER_CONFIG = configData as {
-  baseUrl: string;
-  api: string;
-  apiKey: string;
-  headers?: Record<string, string>;
-  compat?: Record<string, unknown>;
-};
-
-const PROVIDER_ID = "codex-lb";
-const BASE_URL = PROVIDER_CONFIG.baseUrl.replace(/\/+$/, "");
-const API_KEY_ENV = PROVIDER_CONFIG.apiKey.replace(/^\$/, "");
-const MODELS_URL = `${BASE_URL}/models`;
-const CACHE_DIR = path.join(os.homedir(), ".pi", "agent", "cache");
-const CACHE_PATH = path.join(CACHE_DIR, `${PROVIDER_ID}-models.json`);
-const LIVE_FETCH_TIMEOUT_MS = 8000;
-
-// Dashboard API for usage stats
-const DASHBOARD_URL = BASE_URL.replace(/\/v1\/?$/, "");
-const USAGE_API_URL = `${DASHBOARD_URL}/api/dashboard/overview?timeframe=24h`;
-
-// ─── OAuth (API Key flow) ──────────────────────────────────────────────────────
-
-interface OAuthCredentials {
-  access: string;
-  refresh: string;
-  expires: number;
-  [key: string]: unknown;
-}
-
-async function loginCodexLb(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-  const apiKey = await callbacks.onPrompt({
-    message: "Enter your codex-lb API key:",
-  });
-  const key = apiKey.trim();
-  if (!key) {
-    throw new Error("API key cannot be empty");
-  }
-  // API keys don't expire
-  return { refresh: key, access: key, expires: Date.now() + 100 * 365 * 24 * 60 * 60 * 1000 };
-}
-
-function refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
-  return Promise.resolve(credentials);
-}
-
-function getApiKey(credentials: OAuthCredentials): string {
-  return credentials.access;
-}
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-interface JsonModel {
-  id: string;
-  name: string;
-  reasoning: boolean;
-  input: ("text" | "image")[];
-  cost: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-  };
-  contextWindow: number;
-  maxTokens: number;
-  thinkingLevelMap?: Record<string, string | null>;
-  compat?: Record<string, unknown>;
-}
-
-interface PatchEntry {
-  name?: string;
-  reasoning?: boolean;
-  input?: ("text" | "image")[];
-  cost?: {
-    input?: number;
-    output?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-  };
-  contextWindow?: number;
-  maxTokens?: number;
-  thinkingLevelMap?: Record<string, string | null>;
-  compat?: Record<string, unknown>;
-}
-
-type PatchData = Record<string, PatchEntry>;
-
-// OpenAI-compatible /v1/models response
-interface V1ModelEntry {
-  id: string;
-  object?: string;
-  created?: number;
-  owned_by?: string;
-  metadata?: {
-    context_window?: number;
-    max_context_window?: number;
-    input_context_window?: number;
-    max_output_tokens?: number;
-  };
-}
-
-interface V1ModelsResponse {
-  object?: string;
-  data?: V1ModelEntry[];
-  // Codex catalog shape (when client_version is present, per codex-lb PR #1163)
-  models?: Array<{
-    slug: string;
-    display_name?: string;
-    description?: string;
-    context_window?: number;
-    max_context_window?: number;
-    input_modalities?: string[];
-    supported_in_api?: boolean;
-    visibility?: string;
-  }>;
-}
-
-// ─── Patch Application ────────────────────────────────────────────────────────
-
-function applyPatch(model: JsonModel, patch: PatchEntry): JsonModel {
-  const result = { ...model };
-
-  if (patch.name !== undefined) result.name = patch.name;
-  if (patch.reasoning !== undefined) result.reasoning = patch.reasoning;
-  if (patch.input !== undefined) result.input = patch.input;
-  if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
-  if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
-  if (patch.thinkingLevelMap !== undefined) result.thinkingLevelMap = { ...patch.thinkingLevelMap };
-
-  if (patch.cost) {
-    result.cost = {
-      input: patch.cost.input ?? result.cost.input,
-      output: patch.cost.output ?? result.cost.output,
-      cacheRead: patch.cost.cacheRead ?? result.cost.cacheRead,
-      cacheWrite: patch.cost.cacheWrite ?? result.cost.cacheWrite,
-    };
-  }
-  if (patch.compat) {
-    result.compat = { ...(result.compat || {}), ...patch.compat };
-  }
-
-  if (!result.reasoning && result.compat?.thinkingFormat) {
-    delete result.compat.thinkingFormat;
-  }
-  if (result.compat && Object.keys(result.compat).length === 0) {
-    delete result.compat;
-  }
-
-  return result;
-}
-
-/** Full pipeline: base models → patch → result */
-function buildModels(base: JsonModel[], patch: PatchData): JsonModel[] {
-  const modelMap = new Map<string, JsonModel>();
-
-  for (const model of base) {
-    modelMap.set(model.id, model);
-  }
-
-  for (const [id, patchEntry] of Object.entries(patch)) {
-    const existing = modelMap.get(id);
-    if (existing) {
-      modelMap.set(id, applyPatch(existing, patchEntry));
-    }
-  }
-
-  return Array.from(modelMap.values());
-}
-
-// ─── Stale-While-Revalidate Model Sync ────────────────────────────────────────
-
-const DEFAULT_THINKING_LEVEL_MAP: Record<string, string> = {
-  off: "off",
-  minimal: "low",
-  low: "low",
-  medium: "medium",
-  high: "high",
-  xhigh: "xhigh",
-};
-
-const HIDDEN_SLUGS = new Set(["codex-auto-review"]);
-
-/** Transform a model from the Codex catalog shape (`models[]`). */
-function transformCodexModel(entry: NonNullable<V1ModelsResponse["models"]>[number]): JsonModel | null {
-  if (entry.visibility && entry.visibility !== "list") return null;
-  if (HIDDEN_SLUGS.has(entry.slug)) return null;
-  const ctx = entry.context_window || entry.max_context_window || 272000;
-  const inputModalities = entry.input_modalities ?? ["text", "image"];
-  return {
-    id: entry.slug,
-    name: entry.display_name || entry.slug,
-    reasoning: true,
-    input: inputModalities.includes("image") ? ["text", "image"] : ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: ctx,
-    maxTokens: 128000,
-    thinkingLevelMap: { ...DEFAULT_THINKING_LEVEL_MAP },
-  };
-}
-
-/** Transform a model from the OpenAI-compatible shape (`data[]`). */
-function transformV1Model(entry: V1ModelEntry): JsonModel | null {
-  const meta = entry.metadata || {};
-  return {
-    id: entry.id,
-    name: entry.id,
-    reasoning: true,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: meta.context_window || meta.max_context_window || 272000,
-    maxTokens: meta.max_output_tokens || 128000,
-    thinkingLevelMap: { ...DEFAULT_THINKING_LEVEL_MAP },
-  };
-}
-
-async function fetchLiveModels(
-  apiKey: string,
-  signal?: AbortSignal,
-): Promise<JsonModel[] | null> {
-  try {
-    const url = `${MODELS_URL}?client_version=0.144.0`;
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${apiKey}`, ...PROVIDER_CONFIG.headers },
-      signal: signal
-        ? AbortSignal.any([AbortSignal.timeout(LIVE_FETCH_TIMEOUT_MS), signal])
-        : AbortSignal.timeout(LIVE_FETCH_TIMEOUT_MS),
-    });
-    if (!response.ok) return null;
-    const data = (await response.json()) as V1ModelsResponse;
-
-    // Prefer Codex catalog shape when present (richer metadata)
-    let models: JsonModel[] | null = null;
-    if (Array.isArray(data.models) && data.models.length > 0) {
-      models = data.models
-        .map(transformCodexModel)
-        .filter((m): m is JsonModel => m !== null);
-    }
-    // Fall back to OpenAI-compatible shape
-    if ((!models || models.length === 0) && Array.isArray(data.data)) {
-      models = data.data
-        .map(transformV1Model)
-        .filter((m): m is JsonModel => m !== null);
-    }
-    if (!models || models.length === 0) return null;
-    return models;
-  } catch {
-    return null;
-  }
-}
-
-function loadCachedModels(): JsonModel[] | null {
-  try {
-    const data = JSON.parse(fs.readFileSync(CACHE_PATH, "utf8"));
-    return Array.isArray(data) ? data : null;
-  } catch {
-    return null;
-  }
-}
-
-function cacheModels(models: JsonModel[]): void {
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    fs.writeFileSync(CACHE_PATH, JSON.stringify(models, null, 2) + "\n");
-  } catch {
-    // Cache write failure is non-fatal
-  }
-}
-
-/**
- * Merge live models with embedded: live metadata is authoritative, but
- * curated fields (thinkingLevelMap, compat, name) from embedded win so
- * provider-specific curation is preserved.
- */
-function mergeWithEmbedded(liveModels: JsonModel[], embeddedModels: JsonModel[]): JsonModel[] {
-  const embeddedMap = new Map(embeddedModels.map((m) => [m.id, m]));
-  const seen = new Set<string>();
-  const result: JsonModel[] = [];
-  for (const liveModel of liveModels) {
-    const embedded = embeddedMap.get(liveModel.id);
-    seen.add(liveModel.id);
-    if (embedded) {
-      result.push({
-        ...liveModel,
-        ...embedded,
-        cost: {
-          input: liveModel.cost.input || embedded.cost.input,
-          output: liveModel.cost.output || embedded.cost.output,
-          cacheRead: liveModel.cost.cacheRead || embedded.cost.cacheRead,
-          cacheWrite: liveModel.cost.cacheWrite || embedded.cost.cacheWrite,
-        },
-        contextWindow: liveModel.contextWindow || embedded.contextWindow,
-      });
-    } else {
-      result.push(liveModel);
-    }
-  }
-  for (const em of embeddedModels) {
-    if (!seen.has(em.id)) {
-      result.push(em);
-    }
-  }
-  return result;
-}
-
-function loadStaleModels(embeddedModels: JsonModel[]): JsonModel[] {
-  const cached = loadCachedModels();
-  if (!cached || cached.length === 0) return embeddedModels;
-
-  const cachedMap = new Map(cached.map((m) => [m.id, m]));
-  for (const em of embeddedModels) {
-    if (!cachedMap.has(em.id)) {
-      cached.push(em);
-    }
-  }
-  return cached;
-}
-
-async function revalidateModels(
-  apiKey: string | undefined,
-  embeddedModels: JsonModel[],
-  signal?: AbortSignal,
-): Promise<JsonModel[] | null> {
-  if (!apiKey) return null;
-  const liveModels = await fetchLiveModels(apiKey, signal);
-  if (!liveModels || liveModels.length === 0) return null;
-  const merged = mergeWithEmbedded(liveModels, embeddedModels);
-  cacheModels(merged);
-  return merged;
-}
-
-// ─── API Key Resolution ────────────────────────────────────────────────────────
-
 let cachedApiKey: string | undefined;
-let revalidateAbort: AbortController | null = null;
 let usageAbort: AbortController | null = null;
 
-async function resolveApiKey(modelRegistry: ModelRegistry): Promise<void> {
-  cachedApiKey = (await modelRegistry.getApiKeyForProvider(PROVIDER_ID)) ?? undefined;
-  // Fall back to env var if auth.json has no codex-lb key
-  if (!cachedApiKey) {
-    cachedApiKey = process.env[API_KEY_ENV] ?? undefined;
-  }
+interface V1UsageLimitResponse {
+  limit_type: string;
+  limit_window: string;
+  max_value: number;
+  current_value: number;
+  remaining_value: number;
+  model_filter: string | null;
+  reset_at: string;
+  source: string;
 }
 
-function isCodexLbModel(ctx: any): boolean {
-  return ctx.model?.provider === PROVIDER_ID;
+interface AccountPoolUsage { primary: number | null; secondary: number | null }
+
+interface V1UsagePayload {
+  request_count: number;
+  total_tokens: number;
+  cached_input_tokens: number;
+  total_cost_usd: number;
+  limits: V1UsageLimitResponse[];
+  upstream_limits: V1UsageLimitResponse[];
+  account_pool_usage: AccountPoolUsage | null;
 }
 
-// ─── Provider Registration ────────────────────────────────────────────────────
-
-function buildProviderConfig(models: JsonModel[]) {
-  return {
-    name: "Codex LB (Local)",
-    baseUrl: BASE_URL,
-    apiKey: `$${API_KEY_ENV}`,
-    api: PROVIDER_CONFIG.api,
-    headers: PROVIDER_CONFIG.headers,
-    compat: PROVIDER_CONFIG.compat,
-    models,
-    oauth: {
-      name: "Codex LB (API Key)",
-      login: loginCodexLb,
-      refreshToken,
-      getApiKey,
-    },
-  };
-}
-
-// ─── Usage Footer ──────────────────────────────────────────────────────────────
-
-interface DashboardOverview {
-  accounts?: { total?: number; active?: number };
-  requests?: { total?: number; rateLimited?: number };
-  projections?: { tokens?: number };
-  rateLimits?: {
-    requests?: { limit?: number; remaining?: number; window_seconds?: number };
-    concurrency?: { limit?: number; current?: number };
-  };
-}
-
-async function fetchUsage(
-  apiKey: string | undefined,
-  signal?: AbortSignal,
-): Promise<DashboardOverview | null> {
+async function fetchUsage(apiKey: string | undefined, signal?: AbortSignal, timeoutMs: number = USAGE_FETCH_TIMEOUT_MS): Promise<V1UsagePayload | null> {
   if (!apiKey) return null;
   try {
     const response = await fetch(USAGE_API_URL, {
-      headers: { Authorization: `Bearer ${apiKey}`, ...PROVIDER_CONFIG.headers },
-      signal: signal
-        ? AbortSignal.any([AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS), signal])
-        : AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS),
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) return null;
-    return (await response.json()) as DashboardOverview;
-  } catch {
-    return null;
-  }
+    return (await response.json()) as V1UsagePayload;
+  } catch { return null; }
 }
 
-function applyUsage(usage: DashboardOverview, ctx: any): void {
-  const accounts = usage.accounts;
-  const rateLimits = usage.rateLimits;
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, value));
+}
 
-  if (accounts?.active != null) {
-    sessionConcurrency = rateLimits?.concurrency?.limit ?? null;
-    sessionOthers = Math.max(0, (accounts.active ?? 0) - activeStreams);
-  }
-  if (rateLimits?.requests?.remaining != null) {
-    sessionPlan = "Codex LB";
-  }
+function progressBar(percentRemaining: number): string {
+  const filled = Math.round((clampPercent(percentRemaining) / 100) * BAR_SEGMENTS);
+  return `[${"█".repeat(filled)}${"░".repeat(BAR_SEGMENTS - filled)}]`;
+}
 
+function formatReset(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const reset = new Date(iso);
+  if (Number.isNaN(reset.getTime())) return "";
+  const now = new Date();
+  const time = `${reset.getHours().toString().padStart(2, "0")}:${reset.getMinutes().toString().padStart(2, "0")}`;
+  if (reset.toDateString() === now.toDateString()) return `(resets ${time})`;
+  const day = reset.getDate().toString();
+  const month = reset.toLocaleDateString(undefined, { month: "short" });
+  return `(resets ${time} on ${day} ${month})`;
+}
+
+function formatResetShort(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const reset = new Date(iso);
+  if (Number.isNaN(reset.getTime())) return "";
+  const secs = Math.round((reset.getTime() - Date.now()) / 1000);
+  if (secs <= 0) return "now";
+  const days = Math.floor(secs / 86400);
+  const hours = Math.floor((secs % 86400) / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  if (days > 0 && hours > 0) return `${days}d${hours}h`;
+  if (days > 0) return `${days}d`;
+  if (hours > 0) return `${hours}h`;
+  return `${mins}m`;
+}
+
+const WINDOW_LABELS: Record<string, { full: string; compact: string }> = {
+  "5h": { full: "5h", compact: "5h" },
+  daily: { full: "Daily", compact: "1d" },
+  "7d": { full: "Weekly", compact: "wk" },
+  weekly: { full: "Weekly", compact: "wk" },
+  monthly: { full: "Monthly", compact: "mo" },
+};
+
+function windowLabel(limitWindow: string | null | undefined, fallback: "5h" | "weekly" | "monthly", compact = false): string {
+  if (limitWindow && WINDOW_LABELS[limitWindow]) return compact ? WINDOW_LABELS[limitWindow].compact : WINDOW_LABELS[limitWindow].full;
+  if (compact) return fallback === "weekly" ? "wk" : fallback === "monthly" ? "mo" : fallback;
+  return fallback === "5h" ? "5h" : fallback === "weekly" ? "Weekly" : "Monthly";
+}
+
+function aggregateLimit(payload: V1UsagePayload, ...windows: string[]): V1UsageLimitResponse | null {
+  const limits = payload.upstream_limits.length > 0 ? payload.upstream_limits : payload.limits;
+  for (const w of windows) {
+    const limit = limits.find((l) => !l.model_filter && l.limit_window === w);
+    if (limit) return limit;
+  }
+  return null;
+}
+
+function limitRemainingPercent(payload: V1UsagePayload, ...windows: string[]): number | null {
+  const limit = aggregateLimit(payload, ...windows);
+  if (!limit || limit.max_value <= 0) return null;
+  return clampPercent((limit.remaining_value / limit.max_value) * 100);
+}
+
+function formatWindowLine(limit: V1UsageLimitResponse | null, fallback: "5h" | "weekly" | "monthly", remainingOverride?: number | null): string {
+  const remaining = remainingOverride != null ? clampPercent(remainingOverride) : limit && limit.max_value > 0 ? clampPercent((limit.remaining_value / limit.max_value) * 100) : null;
+  if (remaining == null) return "";
+  const label = `${windowLabel(limit?.limit_window, fallback)} limit:`;
+  const reset = formatReset(limit?.reset_at);
+  return `  ${label.padEnd(28)}${progressBar(remaining)} ${remaining.toFixed(0)}% left ${reset}`.trimEnd();
+}
+
+function formatCodexLbUsageReport(payload: V1UsagePayload, fromCache: boolean): string {
+  const lines: string[] = ["  >_ Codex LB Usage", ""];
+  const pool = payload.account_pool_usage;
+  const primary = formatWindowLine(aggregateLimit(payload, "5h", "daily"), "5h", pool?.primary ?? limitRemainingPercent(payload, "5h", "daily"));
+  if (primary) lines.push(primary);
+  const secondary = formatWindowLine(aggregateLimit(payload, "7d", "weekly"), "weekly", pool?.secondary ?? limitRemainingPercent(payload, "7d", "weekly"));
+  if (secondary) lines.push(secondary);
+  const monthly = formatWindowLine(aggregateLimit(payload, "monthly"), "monthly");
+  if (monthly) lines.push(monthly);
+  if (payload.request_count || payload.total_tokens || payload.total_cost_usd) {
+    if (lines.length > 2) lines.push("");
+    lines.push(`  ${"Requests:".padEnd(28)}${payload.request_count.toLocaleString()}`);
+    lines.push(`  ${"Tokens:".padEnd(28)}${payload.total_tokens.toLocaleString()}`);
+    if (payload.cached_input_tokens) lines.push(`  ${"  cached:".padEnd(28)}${payload.cached_input_tokens.toLocaleString()}`);
+    if (payload.total_cost_usd) lines.push(`  ${"Cost (USD):".padEnd(28)}$${payload.total_cost_usd.toFixed(2)}`);
+  }
+  if (fromCache) { lines.push(""); lines.push("  (cached — use /codex-lb-status --refresh to update)"); }
+  return lines.join("\n");
+}
+
+const USAGE_COLOR_THRESHOLDS: Array<{ max: number; color: "success" | "warning" | "error" }> = [
+  { max: 20, color: "error" },
+  { max: 50, color: "warning" },
+  { max: 101, color: "success" },
+];
+
+function usageColor(remainingPercent: number): "success" | "warning" | "error" {
+  const pct = clampPercent(remainingPercent);
+  return (USAGE_COLOR_THRESHOLDS.find((t) => pct < t.max) ?? USAGE_COLOR_THRESHOLDS[USAGE_COLOR_THRESHOLDS.length - 1]).color;
+}
+
+interface StatuslineSegment { text: string; color?: "success" | "warning" | "error" }
+
+function formatCodexLbUsageStatusline(payload: V1UsagePayload): StatuslineSegment[] | null {
+  const pool = payload.account_pool_usage;
+  const primaryLimit = aggregateLimit(payload, "5h", "daily");
+  const secondaryLimit = aggregateLimit(payload, "7d", "weekly");
+  const primary = pool?.primary ?? limitRemainingPercent(payload, "5h", "daily");
+  const secondary = pool?.secondary ?? limitRemainingPercent(payload, "7d", "weekly");
+  const segments: StatuslineSegment[] = [];
+  if (primary != null) {
+    const pct = clampPercent(primary);
+    const reset = formatResetShort(primaryLimit?.reset_at);
+    const label = windowLabel(primaryLimit?.limit_window, "5h", true);
+    segments.push({ text: "⧗ " }, { text: `${pct.toFixed(0)}%`, color: usageColor(pct) }, { text: ` ${label}${reset ? " " + reset : ""}` });
+  }
+  if (secondary != null) {
+    const pct = clampPercent(secondary);
+    const reset = formatResetShort(secondaryLimit?.reset_at);
+    const label = windowLabel(secondaryLimit?.limit_window, "weekly", true);
+    if (segments.length > 0) segments.push({ text: " " });
+    segments.push({ text: `${pct.toFixed(0)}%`, color: usageColor(pct) }, { text: ` ${label}${reset ? " " + reset : ""}` });
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+function storeUsage(payload: V1UsagePayload): void {
+  cachedUsage = { createdAt: Date.now(), payload };
+  sessionPlan = "Codex LB";
+}
+
+function applyUsage(payload: V1UsagePayload, ctx: any): void {
+  if (!usageAbort || usageAbort.signal.aborted) return; // session shut down
+  storeUsage(payload);
   updateUsageStatus(ctx);
-  if (activeStreams === 0) {
-    resetIdleTimer(ctx);
+  if (activeStreams === 0 && !statuslineSuppressed) resetIdleTimer(ctx);
+}
+
+async function throttledFetchUsage(apiKey: string | undefined, options?: { force?: boolean; signal?: AbortSignal; timeoutMs?: number }): Promise<V1UsagePayload | null> {
+  const now = Date.now();
+  const { force = false, signal, timeoutMs } = options ?? {};
+  if (!force && (usageFetchInFlight || now - lastUsageFetchTime < USAGE_THROTTLE_MS)) return null;
+  if (!force) usageFetchInFlight = true;
+  // Route ALL usage fetches through one chain so they execute sequentially:
+  // newest starts last, completes last, applies last — no stale overwrite,
+  // and lastUsageFetchTime advances monotonically.
+  usageFetchChain = usageFetchChain.catch(() => null).then(async () => {
+    const usage = await fetchUsage(apiKey, signal, timeoutMs);
+    if (usage) lastUsageFetchTime = Date.now();
+    return usage;
+  });
+  try {
+    return await usageFetchChain;
+  } finally {
+    if (!force) usageFetchInFlight = false;
   }
 }
 
-async function throttledFetchUsage(
-  apiKey: string | undefined,
-  options?: { force?: boolean; signal?: AbortSignal },
-): Promise<DashboardOverview | null> {
-  const now = Date.now();
-  const { force = false, signal } = options ?? {};
-  if (!force && (usageFetchInFlight || now - lastUsageFetchTime < USAGE_THROTTLE_MS)) {
-    return null;
-  }
-  usageFetchInFlight = true;
-  try {
-    const usage = await fetchUsage(apiKey, signal);
-    if (usage) {
-      lastUsageFetchTime = now;
-    }
-    return usage;
-  } finally {
-    usageFetchInFlight = false;
-  }
+/** Fetch + apply for background triggers. Guards against: a clear since start
+ *  (clearedGen), the invocation's own signal aborting (session replaced),
+ *  the controller being replaced (signal identity), and shutdown. Re-arms the
+ *  idle timer on a transient failure so polling is self-sustaining. */
+async function refreshUsage(ctx: any, opts: { force?: boolean; signal?: AbortSignal; onEmpty?: boolean } = {}): Promise<void> {
+  const gen = clearedGen;
+  if (opts.signal?.aborted) return;
+  // Resolve the live key each poll so /login or /logout take effect immediately.
+  const key = await currentApiKey(ctx);
+  if (opts.signal?.aborted) return; // session replaced during key resolution
+  if (!usageAbort || usageAbort.signal !== opts.signal) return;
+  const usage = await throttledFetchUsage(key, opts);
+  if (clearedGen !== gen) return; // cleared since this fetch started
+  if (opts.signal?.aborted) return; // invocation's controller aborted (session replaced)
+  if (!usageAbort || usageAbort.signal !== opts.signal || usageAbort.signal.aborted) return;
+  if (usage) applyUsage(usage, ctx); // applyUsage re-arms idle timer on success when idle
+  else if (opts.onEmpty) updateUsageStatus(ctx);
+  // Sustain idle polling across transient failures (applyUsage already re-arms
+  // on success); skip while suppressed so a cleared footer stays gone.
+  if (!usage && activeStreams === 0 && !statuslineSuppressed) resetIdleTimer(ctx);
+}
+
+function getCachedUsage(): V1UsagePayload | null {
+  if (cachedUsage && Date.now() - cachedUsage.createdAt < USAGE_CACHE_TTL_MS) return cachedUsage.payload;
+  return null;
 }
 
 function updateUsageStatus(ctx: any): void {
+  // Only render the footer while a codex-lb model is active.
   let model: any;
-  try {
-    model = ctx.model;
-  } catch {
-    return;
-  }
+  try { model = ctx.model; } catch { model = undefined; }
   if (model?.provider !== PROVIDER_ID) {
-    try { ctx.ui.setStatus("codex-lb-usage", undefined); } catch {}
+    try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
     return;
   }
-  if (!sessionPlan) {
-    try { ctx.ui.setStatus("codex-lb-usage", undefined); } catch {}
+  // Sticky suppression: a cleared footer stays hidden until explicitly re-enabled.
+  if (statuslineSuppressed) {
+    try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
     return;
   }
-  const parts: string[] = [];
-  if (sessionConcurrency != null) {
-    parts.push(`\u27e0 ${(sessionOthers ?? 0) + activeStreams}/${sessionConcurrency}`);
-  }
+  if (!sessionPlan || !cachedUsage) { try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {} return; }
   try {
-    ctx.ui.setStatus("codex-lb-usage", ctx.ui.theme.fg("dim", parts.join(" | ")));
+    const segments = formatCodexLbUsageStatusline(cachedUsage.payload);
+    if (!segments) { ctx.ui.setStatus(STATUS_KEY, undefined); return; }
+    const rendered = segments.map((s) => ctx.ui.theme.fg(s.color ?? "dim", s.text)).join("");
+    ctx.ui.setStatus(STATUS_KEY, rendered);
   } catch {}
 }
 
 function clearUsageStatus(ctx: any): void {
-  try { ctx.ui.setStatus("codex-lb-usage", undefined); } catch {}
+  try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
+  clearedGen++; // invalidate in-flight background fetches
+  statuslineSuppressed = true; // sticky: background fetches must not recreate it
   sessionPlan = null;
-  sessionConcurrency = null;
-  sessionOthers = null;
-  activeStreams = 0;
-  if (idleTimer) {
-    clearTimeout(idleTimer);
-    idleTimer = null;
-  }
-  if (endFetchTimer) {
-    clearTimeout(endFetchTimer);
-    endFetchTimer = null;
-  }
+  cachedUsage = null;
+  // NOTE: activeStreams is intentionally NOT reset — a clear can happen mid-run
+  // and resetting it would corrupt concurrent-stream tracking.
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  if (endFetchTimer) { clearTimeout(endFetchTimer); endFetchTimer = null; }
 }
 
 function resetIdleTimer(ctx: any): void {
+  if (!usageAbort || statuslineSuppressed) return; // shut down or footer suppressed
   if (idleTimer) clearTimeout(idleTimer);
-  const signal = usageAbort?.signal;
-  idleTimer = setTimeout(async () => {
+  const signal = usageAbort.signal;
+  idleTimer = setTimeout(() => {
     idleTimer = null;
     if (activeStreams > 0) return;
-    if (signal?.aborted) return;
-    const usage = await throttledFetchUsage(cachedApiKey, { signal });
-    if (!usage || signal?.aborted) return;
-    applyUsage(usage, ctx);
+    refreshUsage(ctx, { signal });
   }, IDLE_POLL_MS);
 }
 
 function scheduleEndFetch(ctx: any): void {
   if (endFetchTimer) clearTimeout(endFetchTimer);
   const signal = usageAbort?.signal;
-  endFetchTimer = setTimeout(async () => {
+  endFetchTimer = setTimeout(() => {
     endFetchTimer = null;
-    if (signal?.aborted) return;
-    const usage = await throttledFetchUsage(cachedApiKey, { force: true, signal });
-    if (!usage || signal?.aborted) return;
-    applyUsage(usage, ctx);
+    if (!signal || signal.aborted) return;
+    refreshUsage(ctx, { force: true, signal });
   }, END_SETTLE_MS);
 }
 
-// ─── Orphaned Tool-Call Repair ────────────────────────────────────────────────
+// ─── /codex-lb-status command ─────────────────────────────────────────────────
 
-/**
- * Compaction can drop `tool` result messages while keeping the assistant
- * message that issued the tool calls. Responses-style APIs reject requests
- * with orphaned tool_call ids (no matching tool result). This synthesizes
- * placeholder tool results for any orphaned calls before the request fires.
- */
-function repairOrphanedToolCalls(payload: Record<string, any>): Record<string, any> | undefined {
-  const messages = payload.messages;
-  if (!Array.isArray(messages) || messages.length === 0) return undefined;
+const COMMAND_NAME = "codex-lb-status";
 
-  const toolCallIds = new Set<string>();
-  for (const msg of messages) {
-    if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
-      for (const tc of msg.tool_calls) {
-        if (tc.id) toolCallIds.add(tc.id);
-      }
+interface CommandCompletion { value: string; label: string; description?: string }
+const COMMAND_COMPLETIONS: readonly CommandCompletion[] = [
+  { value: "--refresh", label: "--refresh", description: "Refresh usage instead of cached data" },
+  { value: "--no-statusline", label: "--no-statusline", description: "Do not update the statusline" },
+  { value: "--clear-statusline", label: "--clear-statusline", description: "Clear the usage statusline" },
+  { value: "--timeout ", label: "--timeout", description: "Set query timeout in seconds" },
+];
+
+interface ParsedCommandArgs { refresh: boolean; statusline: boolean; clearStatusline: boolean; timeoutMs: number }
+
+function parseCommandArgs(args: string): { ok: true; value: ParsedCommandArgs } | { ok: false; error: string } {
+  const tokens = args.trim().split(/\s+/).filter(Boolean);
+  let refresh = false, statusline = true, clearStatusline = false, timeoutMs = COMMAND_DEFAULT_TIMEOUT_MS;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === "--clear-statusline") { clearStatusline = true; continue; }
+    if (token === "--no-statusline") { statusline = false; continue; }
+    if (token === "--refresh") { refresh = true; continue; }
+    if (token === "--timeout") {
+      const raw = tokens[i + 1];
+      if (!raw) return { ok: false, error: "Usage: /codex-lb-status [--refresh] [--timeout seconds]" };
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0 || n > 120) return { ok: false, error: "--timeout must be a number of seconds between 1 and 120." };
+      timeoutMs = Math.round(n * 1000); i += 1; continue;
     }
+    return { ok: false, error: `Unknown option: ${token}. Usage: /codex-lb-status [--refresh] [--no-statusline] [--clear-statusline] [--timeout seconds]` };
   }
+  return { ok: true, value: { refresh, statusline, clearStatusline, timeoutMs } };
+}
 
-  const toolResultIds = new Set<string>();
-  for (const msg of messages) {
-    if (msg.role === "tool" && msg.tool_call_id) {
-      toolResultIds.add(msg.tool_call_id);
-    }
+function completeCommandArgs(prefix: string): CommandCompletion[] | null {
+  const trimmed = prefix.trimStart();
+  if (trimmed === "") return [...COMMAND_COMPLETIONS];
+  const trailingSpace = /\s$/.test(prefix);
+  const tokens = prefix.trimEnd().split(/\s+/).filter(Boolean);
+  const previous = tokens.at(-1);
+  if (previous === "--timeout" && trailingSpace) return null;
+  if (!trailingSpace && tokens.at(-2) === "--timeout") return null;
+  const current = trailingSpace ? "" : (previous ?? "");
+  if (current && !current.startsWith("-")) return null;
+  const currentRaw = trailingSpace ? "" : (prefix.match(/\S+$/)?.[0] ?? "");
+  const completionPrefix = trailingSpace ? prefix : prefix.slice(0, prefix.length - currentRaw.length);
+  const matches = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(current));
+  return matches.length > 0 ? matches.map((item) => ({ ...item, value: `${completionPrefix}${item.value}` })) : null;
+}
+
+async function runUsageCommand(args: string, ctx: any): Promise<void> {
+  const parsed = parseCommandArgs(args);
+  if (!parsed.ok) { ctx.ui.notify(parsed.error, "warning"); return; }
+  const opts = parsed.value;
+  if (opts.clearStatusline) { clearUsageStatus(ctx); ctx.ui.notify("Codex LB usage statusline cleared.", "info"); return; }
+  // A statusline-enabled command re-enables the footer (clears sticky suppression).
+  if (opts.statusline) statuslineSuppressed = false;
+  const cached = getCachedUsage();
+  if (cached && !opts.refresh) {
+    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0) resetIdleTimer(ctx); }
+    ctx.ui.notify(formatCodexLbUsageReport(cached, true), "info");
+    return;
   }
-
-  const orphanedIds = [...toolCallIds].filter((id) => !toolResultIds.has(id));
-  if (orphanedIds.length === 0) return undefined;
-
-  const newMessages = [...messages];
-  let insertOffset = 0;
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg.role !== "assistant" || !Array.isArray(msg.tool_calls)) continue;
-
-    const orphanedCalls = msg.tool_calls.filter((tc: any) => orphanedIds.includes(tc.id));
-    if (orphanedCalls.length === 0) continue;
-
-    const insertIdx = i + insertOffset + 1;
-    const syntheticResults = orphanedCalls.map((tc: any) => ({
-      role: "tool",
-      tool_call_id: tc.id,
-      content: "[tool result was lost during context compaction]",
-    }));
-
-    newMessages.splice(insertIdx, 0, ...syntheticResults);
-    insertOffset += orphanedCalls.length;
+  const gen = clearedGen;
+  const signal = usageAbort?.signal;
+  if (opts.statusline) { try { ctx.ui.setStatus(STATUS_KEY, "checking"); } catch {} }
+  const key = await currentApiKey(ctx);
+  if (signal?.aborted) return; // session replaced/shutdown during key resolution
+  const fetched = await throttledFetchUsage(key, { force: true, signal, timeoutMs: opts.timeoutMs });
+  if (signal?.aborted) return; // shutdown aborted the fetch — don't touch stale UI
+  if (!fetched) {
+    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0) resetIdleTimer(ctx); }
+    ctx.ui.notify("Unable to read Codex LB usage. Check that codex-lb is running and the API key is valid.", "error");
+    return;
   }
-
-  return { ...payload, messages: newMessages };
+  // Show the report regardless; only persist + update the statusline if the
+  // user hasn't cleared since this refresh started (durable clear).
+  const clearedSinceStart = clearedGen !== gen;
+  if (!clearedSinceStart) {
+    storeUsage(fetched);
+    if (opts.statusline) { updateUsageStatus(ctx); if (activeStreams === 0) resetIdleTimer(ctx); }
+  }
+  ctx.ui.notify(formatCodexLbUsageReport(fetched, false), "info");
 }
 
 // ─── Extension Entry Point ────────────────────────────────────────────────────
 
+function isCodexLbModel(ctx: any): boolean {
+  return ctx.model?.provider === PROVIDER_ID;
+}
+
+async function resolveApiKey(modelRegistry: any): Promise<void> {
+  cachedApiKey = (await modelRegistry.getApiKeyForProvider(PROVIDER_ID)) ?? undefined;
+  if (!cachedApiKey) cachedApiKey = process.env[API_KEY_ENV] ?? undefined;
+}
+
+/** Resolve the live provider key right before a usage fetch so `/login` or
+ *  `/logout` codex-lb (which don't restart the session) take effect immediately.
+ *  Falls back to the module cache if the registry is unavailable. */
+async function currentApiKey(ctx: any): Promise<string | undefined> {
+  const registry = ctx?.modelRegistry;
+  if (!registry?.getProviderAuth) return cachedApiKey;
+  try {
+    // getProviderAuth does NOT swallow resolution errors (unlike
+    // getApiKeyForProvider), so a successful `undefined` after /logout is
+    // authoritative and must clear the cache — not fall back to the stale key.
+    const key = (await registry.getProviderAuth(PROVIDER_ID))?.auth?.apiKey;
+    cachedApiKey = key ?? undefined;
+    return cachedApiKey;
+  } catch {
+    return cachedApiKey;
+  }
+}
+
 export default function (pi: ExtensionAPI) {
-  const embeddedModels = modelsData as JsonModel[];
-  const patches = patchData as PatchData;
+  pi.registerProvider(PROVIDER_ID, {
+    name: "Codex LB",
+    baseUrl: config.baseUrl,
+    api: "openai-codex-responses",
+    apiKey: config.apiKey,
+    models,
+    streamSimple: (model, context, options) => {
+      const realKey = options?.apiKey;
+      if (!realKey) throw new Error(`No API key for provider: ${model.provider}`);
+      cachedApiKey = realKey;
+      patchFetch();
+      const fakeJwt = "codexlb." + FAKE_JWT_PAYLOAD + "." + Date.now().toString(36) + "-" + (nonceState.n++).toString(36);
+      keyMap.set(fakeJwt, realKey);
+      const resultStream = codexStream(model, context, { ...options, apiKey: fakeJwt, transport: "sse", reasoningEffort: (() => {
+        const clamped = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
+        return clamped === "off" ? undefined : clamped;
+      })() });
+      // Clean up the mapping when the stream settles (done/error). result() is a
+      // passive observer promise (does not consume iteration); this survives
+      // the full retry loop (retries precede the terminal event).
+      resultStream.result().finally(() => { keyMap.delete(fakeJwt); }).catch(() => {});
+      return resultStream;
+    },
+  });
 
-  const staleBase = loadStaleModels(embeddedModels);
-  const staleModels = buildModels(staleBase, patches);
-
-  pi.registerProvider(PROVIDER_ID, buildProviderConfig(staleModels));
-
-  pi.on("before_provider_request", (event) => {
-    const p = event.payload as Record<string, any>;
-    const model: string = p.model ?? "";
-    // Only repair for codex-lb models
-    if (!model) return;
-    const repaired = repairOrphanedToolCalls(p);
-    if (repaired) return repaired;
+  pi.registerCommand(COMMAND_NAME, {
+    description: "Show Codex LB rate-limit windows and remaining quota",
+    getArgumentCompletions: completeCommandArgs,
+    handler: async (args, ctx) => { await runUsageCommand(args, ctx); },
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    revalidateAbort?.abort();
-    revalidateAbort = new AbortController();
     usageAbort?.abort();
     usageAbort = new AbortController();
-    const signal = revalidateAbort.signal;
-    resolveApiKey(ctx.modelRegistry).then(async () => {
-      revalidateModels(cachedApiKey, embeddedModels, signal).then((freshBase) => {
-        if (freshBase && !signal.aborted) {
-          pi.registerProvider(PROVIDER_ID, buildProviderConfig(buildModels(freshBase, patches)));
-        }
-      });
-
-      if (!isCodexLbModel(ctx)) {
-        clearUsageStatus(ctx);
-        return;
-      }
-
-      const usage = await throttledFetchUsage(cachedApiKey, { force: true, signal });
-      if (usage && !signal.aborted) {
-        applyUsage(usage, ctx);
-      }
-    });
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (endFetchTimer) { clearTimeout(endFetchTimer); endFetchTimer = null; }
+    statuslineSuppressed = false; // fresh session: re-enable the footer
+    codexRunStack.length = 0;
+    const signal = usageAbort.signal;
+    resolveApiKey(ctx.modelRegistry).then(() => refreshUsage(ctx, { force: true, signal, onEmpty: true }));
   });
 
   pi.on("model_select", (event, ctx) => {
     if (event.model?.provider === PROVIDER_ID) {
-      throttledFetchUsage(cachedApiKey, { force: true }).then((usage) => {
-        if (usage) {
-          applyUsage(usage, ctx);
-        } else {
-          updateUsageStatus(ctx);
-        }
-      });
+      // A model change can land mid-run (between turns). If the active run
+      // wasn't already counted as codex-lb, count it now so agent_end will
+      // decrement and idle polling stays suppressed for the rest of the run.
+      if (codexRunStack.length > 0 && !codexRunStack[codexRunStack.length - 1]) {
+        codexRunStack[codexRunStack.length - 1] = true;
+        activeStreams++;
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      }
+      const signal = usageAbort?.signal;
+      refreshUsage(ctx, { force: true, signal, onEmpty: true });
     } else {
-      clearUsageStatus(ctx);
+      updateUsageStatus(ctx);
     }
   });
 
   pi.on("agent_start", async (_event, ctx) => {
-    if (!isCodexLbModel(ctx)) return;
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
+    const isCodex = isCodexLbModel(ctx);
+    codexRunStack.push(isCodex);
+    if (isCodex) {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      activeStreams++;
     }
-    activeStreams++;
     updateUsageStatus(ctx);
   });
 
   pi.on("agent_end", async (_event, ctx) => {
-    if (!isCodexLbModel(ctx)) return;
-    activeStreams = Math.max(0, activeStreams - 1);
+    const startedCodex = codexRunStack.pop() ?? false;
+    if (startedCodex) {
+      activeStreams = Math.max(0, activeStreams - 1);
+      scheduleEndFetch(ctx);
+    }
     updateUsageStatus(ctx);
-    scheduleEndFetch(ctx);
   });
 
-  pi.on("session_tree", async (_event, ctx) => {
-    updateUsageStatus(ctx);
-  });
+  pi.on("session_tree", async (_event, ctx) => { updateUsageStatus(ctx); });
 
   pi.on("session_shutdown", () => {
-    revalidateAbort?.abort();
     usageAbort?.abort();
     usageAbort = null;
     activeStreams = 0;
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-    if (endFetchTimer) {
-      clearTimeout(endFetchTimer);
-      endFetchTimer = null;
-    }
+    codexRunStack.length = 0;
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (endFetchTimer) { clearTimeout(endFetchTimer); endFetchTimer = null; }
   });
 }

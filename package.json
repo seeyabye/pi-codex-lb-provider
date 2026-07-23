@@ -1,7 +1,7 @@
 {
   "name": "pi-codex-lb-provider",
   "version": "1.0.0",
-  "description": "Pi extension for codex-lb with Responses API compatibility, dynamic model sync, and usage footer",
+  "description": "Minimal pi extension that inherits the built-in openai-codex provider and redirects it to a local codex-lb instance",
   "type": "module",
   "pi": {
     "extensions": ["./index.ts"]
